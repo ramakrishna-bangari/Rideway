@@ -1,0 +1,366 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rideway-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rideway}
+      POSTGRES_USER: ${POSTGRES_USER:-rideway_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rideway_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rideway_user} -d ${POSTGRES_DB:-rideway}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: rideway-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: rideway-kafka
+    hostname: kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,EXTERNAL://:29092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      KAFKA_LOG_RETENTION_HOURS: 24
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    volumes:
+      - rideway-kafka-data:/var/lib/kafka/data
+
+  kafka-init-topics:
+    image: apache/kafka:latest
+    container_name: rideway-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ride-events --replication-factor 1 --partitions 3
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic ride-events.DLT --replication-factor 1 --partitions 3
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic notification-events --replication-factor 1 --partitions 3
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic notification-events.DLT --replication-factor 1 --partitions 3
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: rideway-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: rideway-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+  rideway-eureka-server:
+    build:
+      context: ./rideway-eureka-server
+    container_name: rideway-eureka-server
+    ports:
+      - "8761:8761"
+    environment:
+      PORT: 8761
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8761' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  config-server:
+    build:
+      context: ./config-server
+    container_name: rideway-config-server
+    depends_on:
+      rideway-eureka-server:
+        condition: service_healthy
+    ports:
+      - "8888:8888"
+    environment:
+      PORT: 8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8888' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  rideway-identity-service:
+    build:
+      context: ./rideway-identity-service
+    container_name: rideway-identity-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8084:8084"
+    environment:
+      PORT: 8084
+      SERVER_PORT: 8084
+      IDENTITY_DB_URL: ${IDENTITY_DB_URL:-jdbc:postgresql://postgres:5432/rideway}
+      IDENTITY_DB_USERNAME: ${IDENTITY_DB_USERNAME:-rideway_user}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:-rideway_pass}
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8084' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  rideway-ride-service:
+    build:
+      context: ./rideway-ride-service
+    container_name: rideway-ride-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      kafka-init-topics:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8082:8082"
+    environment:
+      PORT: 8082
+      SERVER_PORT: 8082
+      RIDE_DB_URL: ${RIDE_DB_URL:-jdbc:postgresql://postgres:5432/rideway}
+      RIDE_DB_USERNAME: ${RIDE_DB_USERNAME:-rideway_user}
+      RIDE_DB_PASSWORD: ${RIDE_DB_PASSWORD:-rideway_pass}
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+      DISPATCH_SERVICE_URL: http://dispatch-service:8089
+      NOTIFICATION_SERVICE_URL: http://notification-service:8083
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SASL_MECHANISM: ""
+      KAFKA_USERNAME: ""
+      KAFKA_PASSWORD: ""
+      KAFKA_SSL_TRUSTSTORE_LOCATION: ""
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8082' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  dispatch-service:
+    build:
+      context: ./dispatch-service
+    container_name: rideway-dispatch-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      kafka-init-topics:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8089:8089"
+    environment:
+      PORT: 8089
+      SERVER_PORT: 8089
+      DISPATCH_DB_URL: ${DISPATCH_DB_URL:-jdbc:postgresql://postgres:5432/rideway}
+      DISPATCH_DB_USERNAME: ${DISPATCH_DB_USERNAME:-rideway_user}
+      DISPATCH_DB_PASSWORD: ${DISPATCH_DB_PASSWORD:-rideway_pass}
+      DISPATCH_REDIS_URL: ${DISPATCH_REDIS_URL:-redis://redis:6379}
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+      RIDE_SERVICE_URL: http://rideway-ride-service:8082
+      IDENTITY_SERVICE_URL: http://rideway-identity-service:8084
+      NOTIFICATION_SERVICE_URL: http://notification-service:8083
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SASL_MECHANISM: ""
+      KAFKA_USERNAME: ""
+      KAFKA_PASSWORD: ""
+      KAFKA_SSL_TRUSTSTORE_LOCATION: ""
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8089' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  payment-service:
+    build:
+      context: ./payment-service
+    container_name: rideway-payment-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8085:8085"
+    environment:
+      PORT: 8085
+      SERVER_PORT: 8085
+      PAYMENT_DB_URL: ${PAYMENT_DB_URL:-jdbc:postgresql://postgres:5432/rideway}
+      PAYMENT_DB_USERNAME: ${PAYMENT_DB_USERNAME:-rideway_user}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD:-rideway_pass}
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+      RIDE_SERVICE_URL: http://rideway-ride-service:8082
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8085' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  notification-service:
+    build:
+      context: ./notification-service
+    container_name: rideway-notification-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      kafka-init-topics:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8083:8083"
+    environment:
+      PORT: 8083
+      SERVER_PORT: 8083
+      NOTIFICATION_DB_URL: ${NOTIFICATION_DB_URL:-jdbc:postgresql://postgres:5432/rideway}
+      NOTIFICATION_DB_USERNAME: ${NOTIFICATION_DB_USERNAME:-rideway_user}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:-rideway_pass}
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SASL_MECHANISM: ""
+      KAFKA_USERNAME: ""
+      KAFKA_PASSWORD: ""
+      KAFKA_SSL_TRUSTSTORE_LOCATION: ""
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8083' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  api-gateway:
+    build:
+      context: ./api-gateway
+    container_name: rideway-api-gateway
+    depends_on:
+      rideway-eureka-server:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+      rideway-identity-service:
+        condition: service_healthy
+      rideway-ride-service:
+        condition: service_healthy
+      dispatch-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      SERVER_PORT: 8080
+      CONFIG_SERVER_URL: http://config-server:8888
+      EUREKA_SERVER_URL: http://rideway-eureka-server:8761/eureka/
+      IDENTITY_SERVICE_URL: http://rideway-identity-service:8084
+      RIDE_SERVICE_URL: http://rideway-ride-service:8082
+      DISPATCH_SERVICE_URL: http://dispatch-service:8089
+      PAYMENT_SERVICE_URL: http://payment-service:8085
+      NOTIFICATION_SERVICE_URL: http://notification-service:8083
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8080' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+
+  rideway-frontend:
+    build:
+      context: ./rideway-frontend
+    container_name: rideway-frontend
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+volumes:
+  postgres_data:
+  rideway-kafka-data:
